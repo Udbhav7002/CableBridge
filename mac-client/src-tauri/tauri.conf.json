@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "CableBridge",
+  "version": "1.0.0",
+  "identifier": "com.fastfiles.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "CableBridge",
+        "width": 1320,
+        "height": 840,
+        "minWidth": 960,
+        "minHeight": 600,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' 'unsafe-inline' phone-thumb: phone-stream: asset: http://asset.localhost; img-src 'self' data: blob: phone-thumb: asset:; media-src 'self' blob: phone-stream: asset:;"
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}

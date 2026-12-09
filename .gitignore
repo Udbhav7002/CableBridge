@@ -1,0 +1,20 @@
+# macOS / OS junk
+.DS_Store
+._*
+
+# Node / Frontend
+mac-client/node_modules/
+mac-client/dist/
+
+# Rust / Tauri
+mac-client/src-tauri/target/
+
+# Android / Gradle
+android-agent/.gradle/
+android-agent/build/
+android-agent/app/build/
+android-agent/local.properties
+*.apk
+*.aab
+*.iml
+.idea/
