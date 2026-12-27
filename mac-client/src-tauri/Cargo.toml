@@ -1,8 +1,8 @@
 [package]
 name = "fast-usb-files"
 version = "1.0.0"
-description = "High-Speed USB File Manager for Android & macOS"
-authors = ["FastFiles"]
+description = "CableBridge — High-Speed USB File Manager for Android & macOS"
+authors = ["CableBridge"]
 edition = "2021"
 
 [lib]
@@ -35,3 +35,8 @@ uuid = { version = "1.16", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3.19"
+
+# Workaround for macOS ld-27200 LINKEDIT misalignment on stripped/release proc-macro dylibs
+[profile.release.build-override]
+opt-level = 0
+debug = true

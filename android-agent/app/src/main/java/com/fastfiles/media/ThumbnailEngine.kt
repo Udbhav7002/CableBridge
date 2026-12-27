@@ -282,7 +282,7 @@ class ThumbnailEngine(private val context: Context) {
             appInfo.publicSourceDir = file.absolutePath
             val drawable = appInfo.loadIcon(pm)
             if (drawable is BitmapDrawable && drawable.bitmap != null) {
-                drawable.bitmap
+                drawable.bitmap.copy(Bitmap.Config.ARGB_8888, false)
             } else {
                 val bmp = Bitmap.createBitmap(maxDim.coerceAtMost(192), maxDim.coerceAtMost(192), Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(bmp)

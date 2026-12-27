@@ -1,15 +1,36 @@
 import { invoke } from "@tauri-apps/api/core";
 import { create } from "zustand";
 import {
+  AdbStatus,
+  AgentStatus,
   ConflictPolicy,
   ConnectedDevice,
   DeviceInfo,
   FileEntry,
   PaneOrigin,
+  PendingDeleteState,
   SortBy,
   TransferProgress,
   VirtualCategory,
 } from "../types";
+import { clampAndroidPath } from "../utils/format";
+
+export function smartRootTargetPath(
+  cat: VirtualCategory,
+  rootPath = "/storage/emulated/0"
+): string | null {
+  const root = rootPath.replace(/\/+$/, "") || "/storage/emulated/0";
+  switch (cat) {
+    case "camera":
+      return `${root}/DCIM/Camera`;
+    case "downloads":
+      return `${root}/Download`;
+    case "screenshots":
+      return `${root}/Pictures/Screenshots`;
+    default:
+      return null;
+  }
+}
 
 interface PaneState {
   path: string;
@@ -20,10 +41,32 @@ interface PaneState {
   error: string | null;
 }
 
+interface CacheEntry {
+  entries: FileEntry[];
+  ts: number;
+}
+
+const CACHE_TTL_MS = 30_000;
+const androidDirCache = new Map<string, CacheEntry>();
+const androidVirtualCache = new Map<string, CacheEntry>();
+let androidLoadSeq = 0;
+let macLoadSeq = 0;
+
+function dirCacheKey(path: string, sortBy: SortBy, sortDesc: boolean, showHidden: boolean) {
+  return `${path}|${sortBy}|${sortDesc}|${showHidden}`;
+}
+
+function virtualCacheKey(cat: VirtualCategory, showHidden: boolean) {
+  return `${cat}|${showHidden}`;
+}
+
 interface FileStoreState {
   devices: ConnectedDevice[];
   activeDevice: ConnectedDevice | null;
   deviceInfo: DeviceInfo | null;
+  adbStatus: AdbStatus | null;
+  agentStatus: AgentStatus;
+  lastError: string | null;
   dualPane: boolean;
   activePane: PaneOrigin;
   viewMode: "grid" | "list";
@@ -36,11 +79,16 @@ interface FileStoreState {
   transfers: Record<string, TransferProgress>;
   conflictPolicy: ConflictPolicy;
   pendingConflict: { destOrigin: PaneOrigin; destDir: string; fileName: string } | null;
+  pendingDelete: PendingDeleteState | null;
 
   android: PaneState;
   mac: PaneState;
 
   setDevices: (devs: ConnectedDevice[]) => void;
+  setAdbStatus: (status: AdbStatus) => void;
+  setAgentStatus: (status: AgentStatus) => void;
+  setLastError: (err: string | null) => void;
+  selectDevice: (serial: string) => Promise<void>;
   toggleDualPane: () => void;
   setActivePane: (pane: PaneOrigin) => void;
   setViewMode: (mode: "grid" | "list") => void;
@@ -51,11 +99,13 @@ interface FileStoreState {
   upsertTransfer: (p: TransferProgress) => void;
   setConflictPolicy: (policy: ConflictPolicy) => void;
   setPendingConflict: (c: { destOrigin: PaneOrigin; destDir: string; fileName: string } | null) => void;
+  setPendingDelete: (d: PendingDeleteState | null) => void;
 
-  loadAndroidDir: (path?: string) => Promise<void>;
-  loadAndroidVirtual: (cat: VirtualCategory) => Promise<void>;
+  loadAndroidDir: (path?: string, opts?: { force?: boolean }) => Promise<void>;
+  loadAndroidVirtual: (cat: VirtualCategory, opts?: { force?: boolean }) => Promise<void>;
   loadMacDir: (path?: string) => Promise<void>;
   refreshActivePane: () => Promise<void>;
+  invalidateAndroidCache: () => void;
   selectEntry: (pane: PaneOrigin, path: string, multi: boolean, range?: boolean) => void;
   setSelectedPaths: (pane: PaneOrigin, paths: Set<string>) => void;
   selectAll: (pane: PaneOrigin) => void;
@@ -75,6 +125,9 @@ export const useFileStore = create<FileStoreState>((set, get) => ({
   devices: [],
   activeDevice: null,
   deviceInfo: null,
+  adbStatus: null,
+  agentStatus: "disconnected",
+  lastError: null,
   dualPane: false,
   activePane: "android",
   viewMode: "grid",
@@ -87,14 +140,17 @@ export const useFileStore = create<FileStoreState>((set, get) => ({
   transfers: {},
   conflictPolicy: "ask",
   pendingConflict: null,
+  pendingDelete: null,
 
   android: initialPane("/storage/emulated/0"),
   mac: initialPane(""),
 
   setDevices: (devs) => {
-    const active = devs[0] ?? null;
+    const ready = devs.find((d) => d.state === "device") ?? null;
+    const active = ready ?? devs[0] ?? null;
     set({ devices: devs, activeDevice: active });
-    if (active) {
+    if (ready) {
+      invoke("select_device", { serial: ready.serial }).catch(() => {});
       invoke<DeviceInfo>("get_device_info")
         .then((info) => {
           set({ deviceInfo: info });
@@ -103,11 +159,30 @@ export const useFileStore = create<FileStoreState>((set, get) => ({
         .catch(() => {
           get().loadAndroidDir("/storage/emulated/0");
         });
+    } else if (active && active.hint) {
+      set((s) => ({
+        deviceInfo: null,
+        android: { ...s.android, entries: [], error: active.hint ?? null },
+      }));
     } else {
       set((s) => ({
         deviceInfo: null,
         android: { ...s.android, entries: [], error: null },
       }));
+    }
+  },
+
+  setAdbStatus: (status) => set({ adbStatus: status }),
+  setAgentStatus: (status) => set({ agentStatus: status }),
+  setLastError: (err) => set({ lastError: err }),
+
+  selectDevice: async (serial) => {
+    const target = get().devices.find((d) => d.serial === serial) ?? null;
+    if (!target) return;
+    set({ activeDevice: target });
+    if (target.state === "device") {
+      await invoke("select_device", { serial });
+      await get().loadAndroidDir("/storage/emulated/0");
     }
   },
 
@@ -145,14 +220,43 @@ export const useFileStore = create<FileStoreState>((set, get) => ({
 
   setConflictPolicy: (policy) => set({ conflictPolicy: policy }),
   setPendingConflict: (c) => set({ pendingConflict: c }),
+  setPendingDelete: (d) => set({ pendingDelete: d }),
 
-  loadAndroidDir: async (path) => {
-    const target = path ?? get().android.path;
+  invalidateAndroidCache: () => {
+    androidDirCache.clear();
+    androidVirtualCache.clear();
+  },
+
+  loadAndroidDir: async (path, opts) => {
+    const force = opts?.force ?? false;
+    const rootPath = get().deviceInfo?.rootPath || "/storage/emulated/0";
+    const target = clampAndroidPath(path ?? get().android.path, rootPath);
     const { sortBy, sortDesc, showHidden } = get();
-    set((s) => ({
-      virtualCategory: null,
-      android: { ...s.android, path: target, loading: true, error: null },
-    }));
+    const key = dirCacheKey(target, sortBy, sortDesc, showHidden);
+    const cached = !force ? androidDirCache.get(key) : undefined;
+    const isFresh = cached && Date.now() - cached.ts < CACHE_TTL_MS;
+    const seq = ++androidLoadSeq;
+
+    if (cached) {
+      set((s) => ({
+        virtualCategory: null,
+        android: {
+          ...s.android,
+          path: target,
+          entries: cached.entries,
+          selectedPaths: new Set(),
+          loading: !isFresh,
+          error: null,
+        },
+      }));
+      if (isFresh) return;
+    } else {
+      set((s) => ({
+        virtualCategory: null,
+        android: { ...s.android, path: target, loading: true, error: null },
+      }));
+    }
+
     try {
       const entries = await invoke<FileEntry[]>("list_android_dir", {
         path: target,
@@ -160,6 +264,8 @@ export const useFileStore = create<FileStoreState>((set, get) => ({
         sortDesc,
         showHidden,
       });
+      androidDirCache.set(key, { entries, ts: Date.now() });
+      if (seq !== androidLoadSeq) return;
       set((s) => ({
         android: {
           ...s.android,
@@ -167,9 +273,11 @@ export const useFileStore = create<FileStoreState>((set, get) => ({
           entries,
           selectedPaths: new Set(),
           loading: false,
+          error: null,
         },
       }));
     } catch (e) {
+      if (seq !== androidLoadSeq) return;
       set((s) => ({
         android: {
           ...s.android,
@@ -180,27 +288,60 @@ export const useFileStore = create<FileStoreState>((set, get) => ({
     }
   },
 
-  loadAndroidVirtual: async (cat) => {
-    const { showHidden } = get();
-    set((s) => ({
-      virtualCategory: cat,
-      activePane: "android",
-      android: { ...s.android, loading: true, error: null },
-    }));
+  loadAndroidVirtual: async (cat, opts) => {
+    const force = opts?.force ?? false;
+    const { showHidden, deviceInfo } = get();
+    const mappedPath = smartRootTargetPath(cat, deviceInfo?.rootPath || "/storage/emulated/0");
+    const key = virtualCacheKey(cat, showHidden);
+    const cached = !force ? androidVirtualCache.get(key) : undefined;
+    const isFresh = cached && Date.now() - cached.ts < CACHE_TTL_MS;
+    const seq = ++androidLoadSeq;
+
+    if (cached) {
+      set((s) => ({
+        virtualCategory: cat,
+        activePane: "android",
+        android: {
+          ...s.android,
+          path: mappedPath ?? s.android.path,
+          entries: cached.entries,
+          selectedPaths: new Set(),
+          loading: !isFresh,
+          error: null,
+        },
+      }));
+      if (isFresh) return;
+    } else {
+      set((s) => ({
+        virtualCategory: cat,
+        activePane: "android",
+        android: {
+          ...s.android,
+          path: mappedPath ?? s.android.path,
+          loading: true,
+          error: null,
+        },
+      }));
+    }
+
     try {
       const entries = await invoke<FileEntry[]>("list_android_virtual", {
         category: cat,
         showHidden,
       });
+      androidVirtualCache.set(key, { entries, ts: Date.now() });
+      if (seq !== androidLoadSeq) return;
       set((s) => ({
         android: {
           ...s.android,
           entries,
           selectedPaths: new Set(),
           loading: false,
+          error: null,
         },
       }));
     } catch (e) {
+      if (seq !== androidLoadSeq) return;
       set((s) => ({
         android: { ...s.android, loading: false, error: String(e) },
       }));
@@ -210,6 +351,7 @@ export const useFileStore = create<FileStoreState>((set, get) => ({
   loadMacDir: async (path) => {
     const target = path ?? get().mac.path;
     const { sortBy, sortDesc, showHidden } = get();
+    const seq = ++macLoadSeq;
     set((s) => ({
       mac: { ...s.mac, path: target, loading: true, error: null },
     }));
@@ -222,6 +364,7 @@ export const useFileStore = create<FileStoreState>((set, get) => ({
         sortDesc,
         showHidden,
       });
+      if (seq !== macLoadSeq) return;
       const entries: FileEntry[] = raw.map((r) => ({
         ...r,
         mime: r.isDir ? "inode/directory" : "application/octet-stream",
@@ -237,6 +380,7 @@ export const useFileStore = create<FileStoreState>((set, get) => ({
         },
       }));
     } catch (e) {
+      if (seq !== macLoadSeq) return;
       set((s) => ({
         mac: { ...s.mac, loading: false, error: String(e) },
       }));
@@ -246,8 +390,10 @@ export const useFileStore = create<FileStoreState>((set, get) => ({
   refreshActivePane: async () => {
     const { activePane, virtualCategory, loadAndroidDir, loadAndroidVirtual, loadMacDir, dualPane } = get();
     if (activePane === "android") {
-      if (virtualCategory) await loadAndroidVirtual(virtualCategory);
-      else await loadAndroidDir();
+      androidDirCache.clear();
+      androidVirtualCache.clear();
+      if (virtualCategory) await loadAndroidVirtual(virtualCategory, { force: true });
+      else await loadAndroidDir(undefined, { force: true });
     } else if (dualPane) {
       await loadMacDir();
     }

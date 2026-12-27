@@ -13,11 +13,13 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.Process
 import android.os.StatFs
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.fastfiles.R
 import com.fastfiles.fs.CleanTreeFilter
+import com.fastfiles.fs.PathGuard
 import com.fastfiles.fs.StorageObserver
 import com.fastfiles.io.DirectFileIo
 import com.fastfiles.io.FileOpsHandler
@@ -76,6 +78,11 @@ class UsbFileService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         return START_STICKY
     }
 
@@ -83,6 +90,7 @@ class UsbFileService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        activeClients.set(0)
         runCatching { serverSocket?.close() }
         storageObserver.release()
         releaseWakeLock()
@@ -102,82 +110,79 @@ class UsbFileService : Service() {
     }
 
     private suspend fun handleClient(socket: LocalSocket) {
-        var fsListener: StorageObserver.Listener? = null
+        // Restrict abstract socket access to ADB shell (UID 2000), root (0), or self.
+        // Blocks arbitrary third-party apps on the device from accessing shared storage.
+        val peerUid = runCatching { socket.peerCredentials.uid }.getOrDefault(-1)
+        if (peerUid != Process.SHELL_UID && peerUid != 0 && peerUid != Process.myUid()) {
+            runCatching { socket.close() }
+            return
+        }
+
+        activeClients.incrementAndGet()
+        lastClientActivityMs = System.currentTimeMillis()
         try {
             val input = socket.inputStream
             val output = socket.outputStream
 
             while (serviceScope.isActive) {
                 val frame = BinaryCodec.readFrame(input) ?: break
-                when (frame.opCode) {
-                    ProtocolConst.OP_PING -> {
-                        BinaryCodec.writeFrame(
-                            output,
-                            ProtocolConst.OP_PING,
-                            ProtocolConst.FLAG_RESPONSE or ProtocolConst.FLAG_HEARTBEAT,
-                            ByteArray(0)
-                        )
-                    }
-                    ProtocolConst.OP_GET_INFO -> {
-                        val info = encodeDeviceInfo()
-                        BinaryCodec.writeFrame(output, ProtocolConst.OP_GET_INFO, ProtocolConst.FLAG_RESPONSE, info)
-                    }
-                    ProtocolConst.OP_LIST_DIR -> {
-                        handleListDir(frame, output)
-                    }
-                    ProtocolConst.OP_LIST_VIRTUAL -> {
-                        handleListVirtual(frame, output)
-                    }
-                    ProtocolConst.OP_GET_THUMB -> {
-                        handleGetThumb(frame, output)
-                    }
-                    ProtocolConst.OP_STREAM_RANGE -> {
-                        handleStreamRange(frame, output)
-                    }
-                    ProtocolConst.OP_BATCH_PULL -> {
-                        batchStreamer.handleBatchPull(frame.payload, output)
-                    }
-                    ProtocolConst.OP_BATCH_PUSH -> {
-                        batchStreamer.handleBatchPush(frame.payload, input, output)
-                    }
-                    ProtocolConst.OP_FILE_OPS -> {
-                        val res = fileOpsHandler.handle(frame.payload)
-                        BinaryCodec.writeFrame(output, ProtocolConst.OP_FILE_OPS, ProtocolConst.FLAG_RESPONSE, res)
-                    }
-                    ProtocolConst.OP_FS_EVENTS -> {
-                        val subscribe = decodeBoolField(frame.payload, "subscribe", true)
-                        if (subscribe && fsListener == null) {
-                            val listener = object : StorageObserver.Listener {
-                                override fun onFsEvent(kind: String, path: String) {
-                                    serviceScope.launch {
-                                        runCatching {
-                                            val ev = encodeFsEvent(kind, path)
-                                            BinaryCodec.writeFrame(
-                                                output,
-                                                ProtocolConst.OP_FS_EVENTS,
-                                                ProtocolConst.FLAG_RESPONSE,
-                                                ev
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            fsListener = listener
-                            storageObserver.subscribe(listener)
-                        } else if (!subscribe && fsListener != null) {
-                            storageObserver.unsubscribe(fsListener!!)
-                            fsListener = null
+                lastClientActivityMs = System.currentTimeMillis()
+                try {
+                    when (frame.opCode) {
+                        ProtocolConst.OP_PING -> {
+                            BinaryCodec.writeFrame(
+                                output,
+                                ProtocolConst.OP_PING,
+                                ProtocolConst.FLAG_RESPONSE or ProtocolConst.FLAG_HEARTBEAT,
+                                ByteArray(0)
+                            )
+                        }
+                        ProtocolConst.OP_GET_INFO -> {
+                            val info = encodeDeviceInfo()
+                            BinaryCodec.writeFrame(output, ProtocolConst.OP_GET_INFO, ProtocolConst.FLAG_RESPONSE, info)
+                        }
+                        ProtocolConst.OP_LIST_DIR -> {
+                            handleListDir(frame, output)
+                        }
+                        ProtocolConst.OP_LIST_VIRTUAL -> {
+                            handleListVirtual(frame, output)
+                        }
+                        ProtocolConst.OP_GET_THUMB -> {
+                            handleGetThumb(frame, output)
+                        }
+                        ProtocolConst.OP_STREAM_RANGE -> {
+                            handleStreamRange(frame, output)
+                        }
+                        ProtocolConst.OP_BATCH_PULL -> {
+                            batchStreamer.handleBatchPull(frame.payload, output)
+                        }
+                        ProtocolConst.OP_BATCH_PUSH -> {
+                            batchStreamer.handleBatchPush(frame.payload, input, output)
+                        }
+                        ProtocolConst.OP_FILE_OPS -> {
+                            val res = fileOpsHandler.handle(frame.payload)
+                            BinaryCodec.writeFrame(output, ProtocolConst.OP_FILE_OPS, ProtocolConst.FLAG_RESPONSE, res)
+                        }
+                        ProtocolConst.OP_FS_EVENTS -> {
+                            // Unsolicited frames must not share a synchronous RPC stream.
+                            BinaryCodec.writeError(
+                                output,
+                                ProtocolConst.OP_FS_EVENTS,
+                                "FS_EVENTS requires a dedicated event channel"
+                            )
+                        }
+                        else -> {
+                            BinaryCodec.writeError(output, frame.opCode, "Unsupported opcode: ${frame.opCode}")
                         }
                     }
-                    else -> {
-                        BinaryCodec.writeError(output, frame.opCode, "Unsupported opcode: ${frame.opCode}")
-                    }
+                } catch (e: Exception) {
+                    BinaryCodec.writeError(output, frame.opCode, e.message ?: e.javaClass.simpleName)
                 }
             }
         } catch (_: Exception) {
             // Client disconnected or stream closed
         } finally {
-            fsListener?.let { storageObserver.unsubscribe(it) }
+            activeClients.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
             runCatching { socket.close() }
         }
     }
@@ -198,7 +203,8 @@ class UsbFileService : Service() {
                 else -> unpacker.skipValue()
             }
         }
-        val entries = CleanTreeFilter.listDirectory(path, sortBy, sortDesc, showHidden)
+        val safeDir = PathGuard.resolveInsideRoot(path.ifBlank { CleanTreeFilter.storageRoot.absolutePath }, allowRoot = true)
+        val entries = CleanTreeFilter.listDirectory(safeDir.absolutePath, sortBy, sortDesc, showHidden)
         val encoded = CleanTreeFilter.encodeEntries(entries)
         BinaryCodec.writeFrame(output, ProtocolConst.OP_LIST_DIR, ProtocolConst.FLAG_RESPONSE, encoded)
     }
@@ -234,7 +240,8 @@ class UsbFileService : Service() {
                 else -> unpacker.skipValue()
             }
         }
-        val bytes = thumbnailEngine.getThumbnail(thumbKey, path, maxDim)
+        val safeFile = PathGuard.resolveInsideRoot(path, allowRoot = false)
+        val bytes = thumbnailEngine.getThumbnail(thumbKey, safeFile.absolutePath, maxDim)
         if (bytes != null) {
             BinaryCodec.writeFrame(output, ProtocolConst.OP_GET_THUMB, ProtocolConst.FLAG_RESPONSE, bytes)
         } else {
@@ -256,7 +263,8 @@ class UsbFileService : Service() {
                 else -> unpacker.skipValue()
             }
         }
-        val slice = DirectFileIo.readRange(File(path), offset, length.coerceAtMost(4 * 1024 * 1024))
+        val safeFile = PathGuard.resolveInsideRoot(path, allowRoot = false)
+        val slice = DirectFileIo.readRange(safeFile, offset.coerceAtLeast(0L), length.coerceIn(0, 4 * 1024 * 1024))
         BinaryCodec.writeFrame(output, ProtocolConst.OP_STREAM_RANGE, ProtocolConst.FLAG_RESPONSE, slice)
     }
 
@@ -270,7 +278,7 @@ class UsbFileService : Service() {
 
         val out = ByteArrayOutputStream()
         val packer = MessagePack.newDefaultPacker(out)
-        packer.packMapHeader(7)
+        packer.packMapHeader(9)
         packer.packString("model").packString("${Build.MANUFACTURER} ${Build.MODEL}")
         packer.packString("androidVersion").packString(Build.VERSION.RELEASE)
         packer.packString("sdkInt").packInt(Build.VERSION.SDK_INT)
@@ -278,6 +286,8 @@ class UsbFileService : Service() {
         packer.packString("totalBytes").packLong(totalBytes)
         packer.packString("freeBytes").packLong(freeBytes)
         packer.packString("rootPath").packString(root.absolutePath)
+        packer.packString("protocolVersion").packInt(2)
+        packer.packString("appVersion").packString("1.0.0")
         packer.close()
         return out.toByteArray()
     }
@@ -336,18 +346,28 @@ class UsbFileService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.service_notification_title))
             .setContentText(getString(R.string.service_notification_text))
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(R.drawable.ic_usb_notification)
             .setOngoing(true)
             .build()
     }
 
     companion object {
-        const val SOCKET_NAME = "fastfiles"
-        private const val CHANNEL_ID = "fastfiles_usb_channel"
+        const val SOCKET_NAME = "cablebridge"
+        const val ACTION_STOP = "com.cablebridge.agent.ACTION_STOP"
+        private const val CHANNEL_ID = "cablebridge_usb_channel"
         private const val NOTIFICATION_ID = 1001
 
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        val activeClients = AtomicInteger(0)
+
+        @Volatile
+        var lastClientActivityMs: Long = 0L
+            private set
+
+        fun isMacConnected(): Boolean =
+            isRunning && (activeClients.get() > 0 || (System.currentTimeMillis() - lastClientActivityMs) < 8_000L)
     }
 }

@@ -2,11 +2,11 @@ package com.fastfiles.io
 
 import android.content.Context
 import android.media.MediaScannerConnection
-import com.fastfiles.fs.CleanTreeFilter
-import com.fastfiles.protocol.XxHash64
+import com.fastfiles.fs.PathGuard
 import org.msgpack.core.MessagePack
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
@@ -24,73 +24,94 @@ class FileOpsHandler(private val context: Context) {
         var affected = 0
         var errorMsg: String? = null
         val scanPaths = mutableListOf<String>()
+        val resultPaths = mutableListOf<String>()
 
         try {
             when (req.action.uppercase()) {
                 "MKDIR" -> {
                     val target = req.dest ?: req.sources.firstOrNull()
                         ?: throw IllegalArgumentException("Missing directory path")
-                    val dir = File(target)
+                    val dir = PathGuard.resolveInsideRoot(target, allowRoot = false)
                     if (!dir.exists() && !dir.mkdirs()) {
-                        throw IllegalStateException("Failed to create directory: $target")
+                        throw IllegalStateException("Failed to create directory: ${dir.name}")
                     }
                     affected = 1
+                    resultPaths.add(dir.absolutePath)
                 }
                 "RENAME" -> {
                     val srcPath = req.sources.firstOrNull() ?: throw IllegalArgumentException("Missing source")
-                    val newName = req.newName ?: throw IllegalArgumentException("Missing newName")
-                    val src = File(srcPath)
-                    val dst = File(src.parentFile, newName)
+                    val safeName = PathGuard.validateSingleName(
+                        req.newName ?: throw IllegalArgumentException("Missing newName")
+                    )
+                    val src = PathGuard.resolveInsideRoot(srcPath, allowRoot = false)
+                    val dst = PathGuard.resolveInsideRoot(File(src.parentFile, safeName).path, allowRoot = false)
                     if (dst.exists()) throw IllegalStateException("Target already exists: ${dst.name}")
                     if (!src.renameTo(dst)) throw IllegalStateException("Rename failed")
                     affected = 1
                     scanPaths.add(src.absolutePath)
                     scanPaths.add(dst.absolutePath)
+                    resultPaths.add(dst.absolutePath)
                 }
                 "MOVE" -> {
-                    val destDir = File(req.dest ?: throw IllegalArgumentException("Missing dest"))
+                    val destDir = PathGuard.resolveInsideRoot(
+                        req.dest ?: throw IllegalArgumentException("Missing dest"),
+                        allowRoot = true
+                    )
                     if (!destDir.exists()) destDir.mkdirs()
                     for (srcPath in req.sources) {
-                        val src = File(srcPath)
+                        val src = PathGuard.resolveInsideRoot(srcPath, allowRoot = false)
                         if (!src.exists()) continue
                         val dst = resolveUniqueOrTarget(destDir, src.name, allowOverwrite = false)
-                        if (dst.absolutePath.startsWith(src.absolutePath + File.separator)) {
+                        if (PathGuard.isSelfOrDescendant(src, dst)) {
                             throw IllegalArgumentException("Cannot move folder into itself")
                         }
-                        if (!src.renameTo(dst)) {
-                            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                        }
+                        moveWithCrossVolumeFallback(src, dst, scanPaths)
                         affected++
                         scanPaths.add(src.absolutePath)
                         scanPaths.add(dst.absolutePath)
+                        resultPaths.add("${src.absolutePath}=>${dst.absolutePath}")
                     }
                 }
                 "COPY" -> {
-                    val destDir = File(req.dest ?: throw IllegalArgumentException("Missing dest"))
+                    val destDir = PathGuard.resolveInsideRoot(
+                        req.dest ?: throw IllegalArgumentException("Missing dest"),
+                        allowRoot = true
+                    )
                     if (!destDir.exists()) destDir.mkdirs()
                     for (srcPath in req.sources) {
-                        val src = File(srcPath)
+                        val src = PathGuard.resolveInsideRoot(srcPath, allowRoot = false)
                         if (!src.exists()) continue
-                        val dst = if (src.parentFile?.absolutePath == destDir.absolutePath) {
+                        val dst = if (src.parentFile?.canonicalPath == destDir.canonicalPath) {
                             buildCopyName(destDir, src.name)
                         } else {
-                            File(destDir, src.name)
+                            resolveUniqueOrTarget(destDir, src.name, allowOverwrite = false)
                         }
-                        if (dst.absolutePath.startsWith(src.absolutePath + File.separator)) {
+                        if (PathGuard.isSelfOrDescendant(src, dst)) {
                             throw IllegalArgumentException("Cannot copy folder into itself")
                         }
                         copyRecursive(src, dst, scanPaths)
                         affected++
+                        resultPaths.add(dst.absolutePath)
                     }
                 }
                 "DELETE" -> {
                     for (srcPath in req.sources) {
-                        val src = File(srcPath)
+                        val src = PathGuard.resolveInsideRoot(srcPath, allowRoot = false)
                         if (src.exists()) {
-                            if (src.deleteRecursively()) {
-                                affected++
-                                scanPaths.add(src.absolutePath)
+                            if (!src.deleteRecursively()) {
+                                throw IllegalStateException("Failed to delete: ${src.name}")
                             }
+                            affected++
+                            scanPaths.add(src.absolutePath)
+                        }
+                    }
+                }
+                "EXISTS" -> {
+                    for (srcPath in req.sources) {
+                        val src = PathGuard.resolveInsideRoot(srcPath, allowRoot = true)
+                        if (src.exists()) {
+                            resultPaths.add(src.absolutePath)
+                            affected++
                         }
                     }
                 }
@@ -104,7 +125,40 @@ class FileOpsHandler(private val context: Context) {
             triggerBatchMediaScan(scanPaths)
         }
 
-        return encodeResult(errorMsg == null, affected, errorMsg)
+        return encodeResult(errorMsg == null, affected, errorMsg, resultPaths)
+    }
+
+    private fun moveWithCrossVolumeFallback(src: File, dst: File, scanPaths: MutableList<String>) {
+        if (src.renameTo(dst)) return
+        try {
+            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            return
+        } catch (_: AtomicMoveNotSupportedException) {
+            // Fall through to non-atomic move / copy-verify-delete
+        } catch (_: Exception) {
+            // Fall through to copy-verify-delete for cross-volume moves
+        }
+        try {
+            Files.move(src.toPath(), dst.toPath())
+        } catch (_: Exception) {
+            copyRecursive(src, dst, scanPaths)
+            if (!verifyCopyMatches(src, dst)) {
+                dst.deleteRecursively()
+                throw IllegalStateException("Cross-volume move verification failed for ${src.name}")
+            }
+            if (!src.deleteRecursively()) {
+                throw IllegalStateException("Copied ${src.name}, but failed to remove source")
+            }
+        }
+    }
+
+    private fun verifyCopyMatches(src: File, dst: File): Boolean {
+        if (src.isDirectory) {
+            if (!dst.isDirectory) return false
+            val srcChildren = src.listFiles() ?: return false
+            return srcChildren.all { child -> verifyCopyMatches(child, File(dst, child.name)) }
+        }
+        return dst.exists() && dst.isFile && dst.length() == src.length()
     }
 
     fun triggerBatchMediaScan(paths: List<String>) {
@@ -166,14 +220,18 @@ class FileOpsHandler(private val context: Context) {
         return FileOpRequest(action, sources, dest, newName)
     }
 
-    private fun encodeResult(ok: Boolean, affected: Int, error: String?): ByteArray {
+    private fun encodeResult(ok: Boolean, affected: Int, error: String?, entries: List<String> = emptyList()): ByteArray {
         val out = ByteArrayOutputStream()
         val packer = MessagePack.newDefaultPacker(out)
-        packer.packMapHeader(3)
+        packer.packMapHeader(4)
         packer.packString("ok").packBoolean(ok)
         packer.packString("affected").packInt(affected)
         packer.packString("error")
         if (error == null) packer.packNil() else packer.packString(error)
+        packer.packString("entries").packArrayHeader(entries.size)
+        for (entry in entries) {
+            packer.packString(entry)
+        }
         packer.close()
         return out.toByteArray()
     }

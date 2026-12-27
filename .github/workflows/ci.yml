@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  mac-frontend:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: mac-client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mac-client/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+
+  mac-rust:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: mac-client/src-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Stage stub resources for cargo check/test
+        working-directory: .
+        run: |
+          mkdir -p mac-client/src-tauri/resources/bin mac-client/src-tauri/resources/android
+          touch mac-client/src-tauri/resources/bin/adb mac-client/src-tauri/resources/android/cablebridge-agent.apk
+      - run: cargo test
+      - run: cargo clippy --all-targets -- -D warnings
+
+  android-agent:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android-agent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - run: gradle testDebugUnitTest assembleDebug

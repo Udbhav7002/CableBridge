@@ -1,0 +1,11 @@
+<resources>
+    <style name="Theme.CableBridge" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#090B10</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="colorPrimary">#38BDF8</item>
+        <item name="colorAccent">#38BDF8</item>
+    </style>
+</resources>

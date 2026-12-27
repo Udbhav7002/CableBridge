@@ -1,4 +1,5 @@
-import { ArrowDown, ArrowUp, CheckCircle2, ChevronDown, ChevronUp, XCircle } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { ArrowDown, ArrowUp, CheckCircle2, ChevronDown, ChevronUp, X, XCircle } from "lucide-react";
 import React, { useState } from "react";
 import { useFileStore } from "../stores/fileStore";
 
@@ -16,7 +17,7 @@ export const TransferDrawer: React.FC = () => {
   const activeCount = list.filter((t) => t.status === "running").length;
 
   return (
-    <div className="fixed bottom-4 right-4 z-40 w-96 bg-zinc-900/95 backdrop-blur-md border border-zinc-700/80 rounded-xl shadow-2xl overflow-hidden">
+    <div className="fixed bottom-4 right-4 z-40 w-96 bg-zinc-900/95 backdrop-blur-md border border-zinc-700/80 rounded-xl shadow-2xl overflow-hidden cb-slide-up">
       <button
         onClick={() => setCollapsed((c) => !c)}
         className="w-full flex items-center justify-between px-4 py-2.5 bg-zinc-800/70 hover:bg-zinc-800 text-xs font-medium text-zinc-200"
@@ -55,10 +56,19 @@ export const TransferDrawer: React.FC = () => {
                   </div>
                   <div className="flex items-center gap-2 shrink-0 text-zinc-400 tabular-nums">
                     <span>{t.mbPerSec.toFixed(1)} MB/s</span>
+                    {t.status === "running" && (
+                      <button
+                        onClick={() => invoke("cancel_transfer", { id: t.id }).catch(() => {})}
+                        title="Cancel transfer"
+                        className="p-0.5 rounded hover:bg-zinc-700 text-zinc-400 hover:text-white"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                     {t.status === "completed" && (
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
                     )}
-                    {t.status === "error" && (
+                    {(t.status === "error" || t.status === "cancelled") && (
                       <XCircle className="w-3.5 h-3.5 text-rose-400" />
                     )}
                   </div>
@@ -66,14 +76,14 @@ export const TransferDrawer: React.FC = () => {
 
                 <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
                   <div
-                    className={`h-full transition-all duration-150 ${
-                      t.status === "error"
+                    className={`h-full w-full origin-left transition-transform duration-150 ease-out ${
+                      t.status === "error" || t.status === "cancelled"
                         ? "bg-rose-500"
                         : t.status === "completed"
                         ? "bg-emerald-500"
                         : "bg-sky-500"
                     }`}
-                    style={{ width: `${pct}%` }}
+                    style={{ transform: `scaleX(${pct / 100})` }}
                   />
                 </div>
 
@@ -85,6 +95,11 @@ export const TransferDrawer: React.FC = () => {
                     {formatMb(t.bytesDone)} / {formatMb(t.bytesTotal)} MB ({pct}%)
                   </span>
                 </div>
+                {t.error && (
+                  <div className="text-[11px] text-rose-400 truncate" title={t.error}>
+                    {t.error}
+                  </div>
+                )}
               </div>
             );
           })}

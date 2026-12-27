@@ -8,6 +8,8 @@ mac-client/dist/
 
 # Rust / Tauri
 mac-client/src-tauri/target/
+mac-client/src-tauri/resources/bin/
+mac-client/src-tauri/resources/android/
 
 # Android / Gradle
 android-agent/.gradle/

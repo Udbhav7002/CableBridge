@@ -1,10 +1,26 @@
 export type UsbSpeedTier = "Usb3Gen2" | "Usb3Gen1" | "Usb2" | "Unknown";
 
+export interface AdbStatus {
+  available: boolean;
+  path: string | null;
+  error: string | null;
+}
+
+export type AgentStatus =
+  | "disconnected"
+  | "adb_missing"
+  | "unauthorized"
+  | "agent_stopped"
+  | "reconnecting"
+  | "connected";
+
 export interface ConnectedDevice {
   serial: string;
   model: string;
   speed: UsbSpeedTier;
-  link_label: string;
+  linkLabel: string;
+  state: string;
+  hint?: string | null;
 }
 
 export interface DeviceInfo {
@@ -15,6 +31,8 @@ export interface DeviceInfo {
   totalBytes: number;
   freeBytes: number;
   rootPath: string;
+  protocolVersion?: number | null;
+  appVersion?: string | null;
 }
 
 export interface FileEntry {
@@ -48,7 +66,7 @@ export interface TransferProgress {
   bytesDone: number;
   bytesTotal: number;
   mbPerSec: number;
-  status: "running" | "completed" | "error";
+  status: "running" | "completed" | "cancelled" | "error";
   error?: string;
 }
 
@@ -56,4 +74,10 @@ export interface ConflictPromptState {
   fileName: string;
   destOrigin: PaneOrigin;
   destDir: string;
+}
+
+export interface PendingDeleteState {
+  pane: PaneOrigin;
+  paths: string[];
+  label: string;
 }

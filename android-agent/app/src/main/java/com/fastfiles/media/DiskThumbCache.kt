@@ -32,9 +32,10 @@ class DiskThumbCache(
     }
 
     fun get(key: String): ByteArray? = lock.withLock {
-        val file = entries[key] ?: return null
+        val safeKey = sanitizeKey(key)
+        val file = entries[safeKey] ?: return null
         if (!file.exists()) {
-            entries.remove(key)
+            entries.remove(safeKey)
             return null
         }
         file.setLastModified(System.currentTimeMillis())
@@ -42,12 +43,25 @@ class DiskThumbCache(
     }
 
     fun put(key: String, bytes: ByteArray) = lock.withLock {
-        val file = File(dir, key)
+        val safeKey = sanitizeKey(key)
+        val file = File(dir, safeKey)
+        val tmp = File(dir, "$safeKey.tmp")
         val oldLen = if (file.exists()) file.length() else 0L
-        file.writeBytes(bytes)
+        tmp.writeBytes(bytes)
+        if (!tmp.renameTo(file)) {
+            file.writeBytes(bytes)
+            tmp.delete()
+        }
         totalBytes = totalBytes - oldLen + bytes.size.toLong()
-        entries[key] = file
+        entries[safeKey] = file
         evictIfNeeded()
+    }
+
+    companion object {
+        fun sanitizeKey(key: String): String {
+            val cleaned = key.replace(Regex("[^a-zA-Z0-9._-]"), "_").trimStart('.')
+            return cleaned.ifEmpty { "thumb" }
+        }
     }
 
     private fun evictIfNeeded() {

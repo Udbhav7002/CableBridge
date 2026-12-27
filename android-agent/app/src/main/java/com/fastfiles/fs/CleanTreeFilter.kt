@@ -60,12 +60,23 @@ object CleanTreeFilter {
     fun listVirtual(context: Context, category: String, showHidden: Boolean = false): List<FileEntry> {
         val rootPath = storageRoot.absolutePath
         return when (category.lowercase()) {
-            "camera" -> listDirectory(File(storageRoot, "DCIM/Camera").absolutePath, "mtime", true, showHidden)
+            "camera" -> {
+                val fast = queryMediaStoreByPrefix(context.contentResolver, rootPath, "DCIM/Camera/")
+                if (fast.isNotEmpty()) fast
+                else listDirectory(File(storageRoot, "DCIM/Camera").absolutePath, "mtime", true, showHidden)
+            }
             "screenshots" -> {
                 val p1 = File(storageRoot, "Pictures/Screenshots")
                 val p2 = File(storageRoot, "DCIM/Screenshots")
-                val dir = if (p1.exists()) p1 else p2
-                listDirectory(dir.absolutePath, "mtime", true, showHidden)
+                val combined = LinkedHashMap<String, FileEntry>()
+                listOf(p1, p2).forEach { dir ->
+                    if (dir.exists() && dir.isDirectory) {
+                        listDirectory(dir.absolutePath, "mtime", true, showHidden).forEach { entry ->
+                            combined.putIfAbsent(File(entry.path).canonicalPath, entry)
+                        }
+                    }
+                }
+                sortEntries(combined.values.toList(), "mtime", true)
             }
             "downloads" -> listDirectory(File(storageRoot, "Download").absolutePath, "mtime", true, showHidden)
             "raw" -> queryMediaStoreByExtension(context.contentResolver, rootPath, RAW_EXTENSIONS)
@@ -73,6 +84,44 @@ object CleanTreeFilter {
             "large" -> queryLargeFiles(context.contentResolver, rootPath, 100L * 1024L * 1024L)
             else -> emptyList()
         }
+    }
+
+    private fun queryMediaStoreByPrefix(
+        resolver: ContentResolver,
+        rootPath: String,
+        relPrefix: String
+    ): List<FileEntry> {
+        val results = mutableListOf<FileEntry>()
+        val absPrefix = "${rootPath.trimEnd('/')}/$relPrefix"
+        val uri = MediaStore.Files.getContentUri("external")
+        val projection = arrayOf(
+            MediaStore.Files.FileColumns.DATA,
+            MediaStore.Files.FileColumns.DISPLAY_NAME,
+            MediaStore.Files.FileColumns.SIZE,
+            MediaStore.Files.FileColumns.DATE_MODIFIED,
+            MediaStore.Files.FileColumns.MIME_TYPE
+        )
+        val selection = "${MediaStore.Files.FileColumns.DATA} LIKE ? AND ${MediaStore.Files.FileColumns.SIZE} > 0"
+        val args = arrayOf("$absPrefix%")
+        resolver.query(uri, projection, selection, args, "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC")?.use { cursor ->
+            val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATA)
+            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+            val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.SIZE)
+            val mtimeCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_MODIFIED)
+            val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
+            while (cursor.moveToNext() && results.size < 3000) {
+                val filePath = cursor.getString(dataCol) ?: continue
+                val name = cursor.getString(nameCol) ?: filePath.substringAfterLast('/')
+                if (name.startsWith(".")) continue
+                val size = cursor.getLong(sizeCol)
+                val mtimeMs = cursor.getLong(mtimeCol) * 1000L
+                val mime = cursor.getString(mimeCol)?.takeIf { it.isNotBlank() } ?: guessMime(name)
+                val rel = filePath.removePrefix(rootPath)
+                val thumbKey = java.lang.Long.toUnsignedString(XxHash64.hashString("$rel:$size:$mtimeMs"), 16)
+                results.add(FileEntry(name, filePath, false, size, mtimeMs, mime, thumbKey))
+            }
+        }
+        return results
     }
 
     private fun queryMediaStoreByExtension(
@@ -83,16 +132,16 @@ object CleanTreeFilter {
         val results = mutableListOf<FileEntry>()
         val uri = MediaStore.Files.getContentUri("external")
         val projection = arrayOf(MediaStore.Files.FileColumns.DATA)
-        resolver.query(uri, projection, null, null, "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC")?.use { cursor ->
+        val sortedExts = extensions.sorted()
+        val selection = sortedExts.joinToString(" OR ") { "LOWER(${MediaStore.Files.FileColumns.DATA}) LIKE ?" }
+        val args = sortedExts.map { "%.$it" }.toTypedArray()
+        resolver.query(uri, projection, selection, args, "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC")?.use { cursor ->
             val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATA)
             while (cursor.moveToNext() && results.size < 2000) {
                 val filePath = cursor.getString(dataCol) ?: continue
-                val ext = filePath.substringAfterLast('.', "").lowercase()
-                if (ext in extensions) {
-                    val file = File(filePath)
-                    if (file.exists() && file.isFile) {
-                        results.add(toEntry(file, rootPath))
-                    }
+                val file = File(filePath)
+                if (file.exists() && file.isFile) {
+                    results.add(toEntry(file, rootPath))
                 }
             }
         }
@@ -178,7 +227,24 @@ object CleanTreeFilter {
 
     private fun guessMime(name: String): String {
         val ext = name.substringAfterLast('.', "").lowercase()
-        if (ext in RAW_EXTENSIONS) return "image/x-raw-$ext"
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        return when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "heic", "heif" -> "image/heic"
+            "gif" -> "image/gif"
+            "mp4", "m4v" -> "video/mp4"
+            "mov" -> "video/quicktime"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "pdf" -> "application/pdf"
+            "apk" -> "application/vnd.android.package-archive"
+            "zip" -> "application/zip"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            in RAW_EXTENSIONS -> "image/x-raw-$ext"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        }
     }
 }

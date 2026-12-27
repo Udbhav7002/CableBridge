@@ -13,5 +13,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "FastFilesAgent"
+rootProject.name = "CableBridgeAgent"
 include(":app")

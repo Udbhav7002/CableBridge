@@ -21,18 +21,23 @@ export const ConflictModal: React.FC = () => {
     }
     const { destOrigin, destDir } = pending;
     setPending(null);
-    await invoke("clipboard_paste", {
-      destOrigin,
-      destDir,
-      conflictPolicy: policy,
-    });
-    await syncFromBackend();
-    await refreshActivePane();
+    try {
+      await invoke("clipboard_paste", {
+        destOrigin,
+        destDir,
+        conflictPolicy: policy,
+      });
+      await syncFromBackend();
+      await refreshActivePane();
+      useFileStore.getState().setLastError(null);
+    } catch (err) {
+      useFileStore.getState().setLastError(String(err));
+    }
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-xl shadow-2xl p-5 space-y-4">
+    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 cb-fade-in">
+      <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-xl shadow-2xl p-5 space-y-4 cb-pop-in">
         <div className="flex items-start gap-3">
           <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
           <div>

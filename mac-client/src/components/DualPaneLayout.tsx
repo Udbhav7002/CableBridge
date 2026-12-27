@@ -25,8 +25,10 @@ import {
 } from "lucide-react";
 import React, { useEffect, useRef } from "react";
 import { useClipboardStore } from "../stores/clipboardStore";
-import { useFileStore } from "../stores/fileStore";
+import { useFileStore, smartRootTargetPath } from "../stores/fileStore";
 import { PaneOrigin, SortBy, VirtualCategory } from "../types";
+import { clampAndroidPath, extractConflictFileName } from "../utils/format";
+import { ConfirmDeleteModal } from "./ConfirmDeleteModal";
 import { ConflictModal } from "./ConflictModal";
 import { QuickLookModal } from "./QuickLookModal";
 import { TransferDrawer } from "./TransferDrawer";
@@ -43,11 +45,14 @@ const SMART_ROOTS: { id: VirtualCategory; label: string; icon: React.ReactNode }
 
 export const DualPaneLayout: React.FC = () => {
   const store = useFileStore();
-  const clipboard = useClipboardStore();
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const onKeyDown = async (e: KeyboardEvent) => {
+      const store = useFileStore.getState();
+      const clipboard = useClipboardStore.getState();
+      if (store.pendingDelete || store.pendingConflict) return;
+
       const target = e.target as HTMLElement | null;
       const isEditingText =
         target &&
@@ -104,7 +109,12 @@ export const DualPaneLayout: React.FC = () => {
       if (mod && e.key.toLowerCase() === "c") {
         if (selectedEntries.length > 0) {
           e.preventDefault();
-          await clipboard.setClipboard("copy", pane, selectedEntries);
+          try {
+            await clipboard.setClipboard("copy", pane, selectedEntries);
+            store.setLastError(null);
+          } catch (err) {
+            store.setLastError(String(err));
+          }
         }
         return;
       }
@@ -112,33 +122,74 @@ export const DualPaneLayout: React.FC = () => {
       if (mod && e.key.toLowerCase() === "x") {
         if (selectedEntries.length > 0) {
           e.preventDefault();
-          await clipboard.setClipboard("cut", pane, selectedEntries);
+          try {
+            await clipboard.setClipboard("cut", pane, selectedEntries);
+            store.setLastError(null);
+          } catch (err) {
+            store.setLastError(String(err));
+          }
         }
         return;
       }
 
       if (mod && e.key.toLowerCase() === "v") {
         e.preventDefault();
-        const destDir = paneState.path;
+        let destDir = paneState.path;
+        if (pane === "android" && store.virtualCategory) {
+          const mapped = smartRootTargetPath(
+            store.virtualCategory,
+            store.deviceInfo?.rootPath || "/storage/emulated/0"
+          );
+          if (!mapped) {
+            store.setLastError(
+              "Open a folder (like Internal Storage or Downloads) to paste files."
+            );
+            return;
+          }
+          destDir = mapped;
+        }
         if (!destDir) return;
-        await invoke("clipboard_paste", {
-          destOrigin: pane,
-          destDir,
-          conflictPolicy: store.conflictPolicy,
-        });
-        await clipboard.syncFromBackend();
-        await store.refreshActivePane();
-        if (store.dualPane) {
-          await store.loadAndroidDir();
-          await store.loadMacDir();
+        try {
+          await invoke("clipboard_paste", {
+            destOrigin: pane,
+            destDir,
+            conflictPolicy: store.conflictPolicy,
+          });
+          await clipboard.syncFromBackend();
+          if (store.dualPane) {
+            if (store.virtualCategory) {
+              await store.loadAndroidVirtual(store.virtualCategory);
+            } else {
+              await store.loadAndroidDir();
+            }
+            await store.loadMacDir();
+          } else {
+            await store.refreshActivePane();
+          }
+          store.setLastError(null);
+        } catch (err) {
+          const conflictFile = extractConflictFileName(err);
+          if (conflictFile) {
+            store.setPendingConflict({
+              destOrigin: pane,
+              destDir,
+              fileName: conflictFile,
+            });
+          } else {
+            store.setLastError(String(err));
+          }
         }
         return;
       }
 
       if (mod && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        const undone = await invoke<boolean>("clipboard_undo");
-        if (undone) await store.refreshActivePane();
+        try {
+          const undone = await invoke<boolean>("clipboard_undo");
+          if (undone) await store.refreshActivePane();
+        } catch (err) {
+          store.setLastError(String(err));
+        }
         return;
       }
 
@@ -153,21 +204,37 @@ export const DualPaneLayout: React.FC = () => {
       if (e.key === "Delete" || e.key === "Backspace") {
         if (selectedEntries.length > 0) {
           e.preventDefault();
-          const cmd = pane === "android" ? "android_file_ops" : "mac_file_ops";
-          await invoke(cmd, {
-            action: "DELETE",
-            sources: selectedEntries.map((s) => s.path),
-            dest: null,
-            newName: null,
-          });
-          await store.refreshActivePane();
+          if (pane === "android") {
+            const label =
+              selectedEntries.length === 1
+                ? `"${selectedEntries[0].name}"`
+                : `${selectedEntries.length} items`;
+            store.setPendingDelete({
+              pane,
+              paths: selectedEntries.map((s) => s.path),
+              label,
+            });
+            return;
+          }
+          try {
+            await invoke("mac_file_ops", {
+              action: "DELETE",
+              sources: selectedEntries.map((s) => s.path),
+              dest: null,
+              newName: null,
+            });
+            await store.refreshActivePane();
+            store.setLastError(null);
+          } catch (err) {
+            store.setLastError(String(err));
+          }
         }
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [store, clipboard]);
+  }, []);
 
   // Accept drag-and-drop of files/folders from Finder/Desktop into FastFiles
   useEffect(() => {
@@ -176,20 +243,34 @@ export const DualPaneLayout: React.FC = () => {
         const paths = event.payload.paths;
         if (!paths || paths.length === 0) return;
         const st = useFileStore.getState();
-        const destDir = st.android.path || "/storage/emulated/0/Download";
+        const destOrigin: PaneOrigin = st.dualPane ? st.activePane : "android";
+        const destDir =
+          destOrigin === "mac"
+            ? st.mac.path
+            : st.android.path || "/storage/emulated/0/Download";
+        if (!destDir) return;
         const items = paths.map((p) => ({
           path: p,
           name: p.split("/").pop() || "file",
           isDir: false,
           size: 0,
         }));
-        await invoke("transfer_drop_paths", {
-          srcOrigin: "mac",
-          destOrigin: "android",
-          sources: items,
-          destDir,
-        });
-        await st.loadAndroidDir();
+        try {
+          await invoke("transfer_drop_paths", {
+            srcOrigin: "mac",
+            destOrigin,
+            sources: items,
+            destDir,
+          });
+          if (destOrigin === "mac") await st.loadMacDir();
+          else {
+            st.invalidateAndroidCache();
+            await st.loadAndroidDir(undefined, { force: true });
+          }
+          st.setLastError(null);
+        } catch (err) {
+          st.setLastError(String(err));
+        }
       }
     });
     return () => {
@@ -218,14 +299,55 @@ export const DualPaneLayout: React.FC = () => {
         sources: parsed.items,
         destDir,
       });
-      if (destOrigin === "android") await store.loadAndroidDir();
-      else await store.loadMacDir();
-    } catch {
-      // ignore invalid drag payload
+      if (destOrigin === "android") {
+        store.invalidateAndroidCache();
+        await store.loadAndroidDir(undefined, { force: true });
+      } else await store.loadMacDir();
+      store.setLastError(null);
+    } catch (err) {
+      store.setLastError(String(err));
     }
   };
 
+  const androidRoot = store.deviceInfo?.rootPath || "/storage/emulated/0";
+
   const renderBreadcrumbs = (pane: PaneOrigin, fullPath: string) => {
+    if (pane === "android") {
+      const safePath = clampAndroidPath(fullPath, androidRoot);
+      const normRoot = androidRoot.replace(/\/+$/, "");
+      const rel = safePath.slice(normRoot.length).replace(/^\/+/, "");
+      const relParts = rel ? rel.split("/").filter(Boolean) : [];
+      return (
+        <div className="flex items-center gap-0.5 overflow-x-auto text-xs font-mono text-zinc-300">
+          <button
+            onClick={() => store.loadAndroidDir(normRoot)}
+            className={`px-1 py-0.5 rounded hover:bg-zinc-800 shrink-0 ${
+              relParts.length === 0 ? "text-zinc-100 font-medium" : "text-zinc-400"
+            }`}
+          >
+            Internal Storage
+          </button>
+          {relParts.map((part, idx) => {
+            const target = `${normRoot}/${relParts.slice(0, idx + 1).join("/")}`;
+            const isLast = idx === relParts.length - 1;
+            return (
+              <React.Fragment key={target}>
+                <ChevronRight className="w-3 h-3 text-zinc-600 shrink-0" />
+                <button
+                  onClick={() => store.loadAndroidDir(target)}
+                  className={`px-1 py-0.5 rounded hover:bg-zinc-800 truncate max-w-[140px] ${
+                    isLast ? "text-zinc-100 font-medium" : "text-zinc-400"
+                  }`}
+                >
+                  {part}
+                </button>
+              </React.Fragment>
+            );
+          })}
+        </div>
+      );
+    }
+
     const parts = fullPath.split("/").filter(Boolean);
     return (
       <div className="flex items-center gap-0.5 overflow-x-auto text-xs font-mono text-zinc-300">
@@ -236,11 +358,7 @@ export const DualPaneLayout: React.FC = () => {
             <React.Fragment key={target}>
               <ChevronRight className="w-3 h-3 text-zinc-600 shrink-0" />
               <button
-                onClick={() =>
-                  pane === "android"
-                    ? store.loadAndroidDir(target)
-                    : store.loadMacDir(target)
-                }
+                onClick={() => store.loadMacDir(target)}
                 className={`px-1 py-0.5 rounded hover:bg-zinc-800 truncate max-w-[140px] ${
                   isLast ? "text-zinc-100 font-medium" : "text-zinc-400"
                 }`}
@@ -273,13 +391,26 @@ export const DualPaneLayout: React.FC = () => {
   };
 
   const navigateUp = (pane: PaneOrigin) => {
-    const cur = store[pane].path;
+    if (pane === "android") {
+      if (store.virtualCategory) {
+        store.loadAndroidDir(androidRoot);
+        return;
+      }
+      const cur = clampAndroidPath(store.android.path, androidRoot);
+      const normRoot = androidRoot.replace(/\/+$/, "");
+      if (cur === normRoot) return;
+      const parts = cur.split("/").filter(Boolean);
+      parts.pop();
+      const next = clampAndroidPath("/" + parts.join("/"), normRoot);
+      store.loadAndroidDir(next);
+      return;
+    }
+
+    const cur = store.mac.path;
     if (!cur || cur === "/") return;
     const parts = cur.split("/").filter(Boolean);
     parts.pop();
-    const next = "/" + parts.join("/");
-    if (pane === "android") store.loadAndroidDir(next || "/storage/emulated/0");
-    else store.loadMacDir(next || "/");
+    store.loadMacDir("/" + parts.join("/") || "/");
   };
 
   const createNewFolder = async (pane: PaneOrigin) => {
@@ -288,13 +419,18 @@ export const DualPaneLayout: React.FC = () => {
     const base = store[pane].path;
     const full = `${base.replace(/\/$/, "")}/${name.trim()}`;
     const cmd = pane === "android" ? "android_file_ops" : "mac_file_ops";
-    await invoke(cmd, {
-      action: "MKDIR",
-      sources: [],
-      dest: full,
-      newName: null,
-    });
-    await store.refreshActivePane();
+    try {
+      await invoke(cmd, {
+        action: "MKDIR",
+        sources: [],
+        dest: full,
+        newName: null,
+      });
+      await store.refreshActivePane();
+      store.setLastError(null);
+    } catch (err) {
+      store.setLastError(String(err));
+    }
   };
 
   const renderSpeedBadge = () => {
@@ -321,7 +457,7 @@ export const DualPaneLayout: React.FC = () => {
         }`}
       >
         <Zap className="w-3.5 h-3.5" />
-        <span>{dev.model} · {dev.link_label}</span>
+        <span>{dev.model} · {dev.linkLabel}</span>
       </div>
     );
   };
@@ -345,7 +481,7 @@ export const DualPaneLayout: React.FC = () => {
               ref={searchInputRef}
               value={store.searchQuery}
               onChange={(e) => store.setSearchQuery(e.target.value)}
-              placeholder="Filter files (Ctrl+F)"
+              placeholder="Filter files (Cmd+F)"
               className="w-48 pl-8 pr-3 py-1 text-xs bg-zinc-950 border border-zinc-800 rounded-md text-zinc-200 placeholder:text-zinc-500 focus:border-sky-500 outline-none"
             />
           </div>
@@ -539,7 +675,12 @@ export const DualPaneLayout: React.FC = () => {
               <Smartphone className="w-3.5 h-3.5 text-sky-400 shrink-0" />
               <button
                 onClick={() => navigateUp("android")}
-                className="p-1 rounded hover:bg-zinc-800 text-zinc-400"
+                disabled={
+                  !store.virtualCategory &&
+                  clampAndroidPath(store.android.path, androidRoot) ===
+                    androidRoot.replace(/\/+$/, "")
+                }
+                className="p-1 rounded hover:bg-zinc-800 text-zinc-400 disabled:opacity-30 disabled:hover:bg-transparent"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
               </button>
@@ -561,28 +702,103 @@ export const DualPaneLayout: React.FC = () => {
           </div>
 
           {store.android.error ? (
-            <div className="flex-1 flex flex-col items-center justify-center gap-3 px-6 text-center">
+            <div className="flex-1 flex flex-col items-center justify-center gap-3 px-6 text-center cb-fade-in">
               <div className="text-sm font-medium text-rose-400">
                 {store.android.error.includes("early eof") ||
                 store.android.error.includes("Connection refused")
-                  ? "CableBridge USB Agent is not running on your phone yet."
+                  ? "CableBridge is not running on your phone yet."
+                  : store.activeDevice?.state === "unauthorized"
+                  ? "Allow USB debugging on your phone"
                   : store.android.error}
               </div>
               {(store.android.error.includes("early eof") ||
                 store.android.error.includes("Connection refused")) && (
                 <p className="text-xs text-zinc-400 max-w-md">
-                  Open <span className="text-zinc-200 font-medium">CableBridge USB Agent</span> on your Android device, grant <span className="text-zinc-200 font-medium">All Files Access</span>, and click Retry below.
+                  Install or open <span className="text-zinc-200 font-medium">CableBridge</span> on your phone, grant <span className="text-zinc-200 font-medium">All Files Access</span>, then click Retry.
                 </p>
               )}
-              <button
-                onClick={() => store.refreshActivePane()}
-                className="px-3 py-1.5 text-xs rounded-md bg-sky-600 hover:bg-sky-500 text-white font-medium"
-              >
-                Retry Connection
-              </button>
+              <div className="flex items-center gap-2 flex-wrap justify-center">
+                {store.activeDevice?.state === "device" &&
+                  (store.android.error.includes("early eof") ||
+                    store.android.error.includes("Connection refused")) && (
+                    <>
+                      <button
+                        onClick={async () => {
+                          if (!store.activeDevice) return;
+                          try {
+                            await invoke("install_android_agent", {
+                              serial: store.activeDevice.serial,
+                            });
+                            await invoke("launch_android_agent", {
+                              serial: store.activeDevice.serial,
+                            });
+                            store.setLastError(null);
+                            setTimeout(() => store.refreshActivePane(), 1200);
+                          } catch (err) {
+                            store.setLastError(String(err));
+                          }
+                        }}
+                        className="px-3 py-1.5 text-xs rounded-md bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-100 font-medium transition-colors"
+                      >
+                        Install &amp; Open on Phone
+                      </button>
+                      <button
+                        onClick={async () => {
+                          if (!store.activeDevice) return;
+                          try {
+                            await invoke("launch_android_agent", {
+                              serial: store.activeDevice.serial,
+                            });
+                            store.setLastError(null);
+                            setTimeout(() => store.refreshActivePane(), 1000);
+                          } catch (err) {
+                            store.setLastError(String(err));
+                          }
+                        }}
+                        className="px-3 py-1.5 text-xs rounded-md bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-100 font-medium transition-colors"
+                      >
+                        Open on Phone
+                      </button>
+                    </>
+                  )}
+                <button
+                  onClick={() => {
+                    const err = store.android.error ?? "";
+                    if (err.includes("Path outside storage root")) {
+                      store.loadAndroidDir(androidRoot);
+                    } else {
+                      store.refreshActivePane();
+                    }
+                  }}
+                  className="px-3 py-1.5 text-xs rounded-md bg-sky-600 hover:bg-sky-500 text-white font-medium transition-colors"
+                >
+                  Retry Connection
+                </button>
+              </div>
+            </div>
+          ) : !store.activeDevice ? (
+            <div className="flex-1 flex flex-col items-center justify-center gap-2.5 px-6 text-center cb-fade-in">
+              <Usb className="w-8 h-8 text-zinc-600 mb-1" />
+              <div className="text-sm font-medium text-zinc-200">
+                {store.adbStatus && !store.adbStatus.available
+                  ? "USB helper (adb) is missing"
+                  : "Connect your Android phone"}
+              </div>
+              <p className="text-xs text-zinc-500 max-w-sm">
+                {store.adbStatus && !store.adbStatus.available
+                  ? store.adbStatus.error ||
+                    "Install android-platform-tools or run the bundled CableBridge app."
+                  : "Plug in with a USB data cable and enable USB debugging in Developer Options."}
+              </p>
             </div>
           ) : (
-            <>
+            <div
+              className={`flex-1 flex flex-col overflow-hidden transition-opacity duration-150 ease-out ${
+                store.android.loading && store.android.entries.length > 0
+                  ? "opacity-75"
+                  : "opacity-100"
+              }`}
+            >
               <VirtualGrid
                 pane="android"
                 entries={store.android.entries}
@@ -591,7 +807,7 @@ export const DualPaneLayout: React.FC = () => {
                 onOpenDir={(p) => store.loadAndroidDir(p)}
               />
               {renderStatusBar("android")}
-            </>
+            </div>
           )}
         </section>
       </div>
@@ -599,6 +815,18 @@ export const DualPaneLayout: React.FC = () => {
       <QuickLookModal />
       <TransferDrawer />
       <ConflictModal />
+      <ConfirmDeleteModal />
+      {store.lastError && (
+        <div className="fixed bottom-4 left-4 z-50 max-w-md px-3 py-2 rounded-md bg-rose-950/95 border border-rose-700 text-xs text-rose-200 flex items-center gap-3">
+          <span className="truncate">{store.lastError}</span>
+          <button
+            onClick={() => store.setLastError(null)}
+            className="text-rose-300 hover:text-white shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
     </div>
   );
 };

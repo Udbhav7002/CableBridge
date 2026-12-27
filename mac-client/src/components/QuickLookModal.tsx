@@ -25,11 +25,11 @@ export const QuickLookModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex flex-col items-center justify-center p-6"
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex flex-col items-center justify-center p-6 cb-fade-in"
       onClick={() => setQuickLookEntry(null)}
     >
       <div
-        className="relative max-w-5xl w-full max-h-[85vh] bg-zinc-900 border border-zinc-700/80 rounded-xl shadow-2xl overflow-hidden flex flex-col"
+        className="relative max-w-5xl w-full max-h-[85vh] bg-zinc-900 border border-zinc-700/80 rounded-xl shadow-2xl overflow-hidden flex flex-col cb-pop-in"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-4 py-2.5 border-b border-zinc-800 bg-zinc-900/95">

@@ -1,5 +1,6 @@
 package com.fastfiles.protocol
 
+import com.fastfiles.fs.PathGuard
 import com.fastfiles.io.DirectFileIo
 import com.fastfiles.io.FileOpsHandler
 import org.msgpack.core.MessagePack
@@ -10,14 +11,26 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 
 data class PullItem(val path: String, val resumeOffset: Long)
-data class PushItem(val destPath: String, val size: Long, val mtimeMs: Long)
+data class PushItem(
+    val destPath: String,
+    val size: Long,
+    val mtimeMs: Long,
+    val isDir: Boolean = false,
+    val conflictPolicy: String = "replace"
+)
 
 /**
  * Handles continuous framed streaming for BATCH_PULL and BATCH_PUSH
  * using 1 MB direct off-heap ByteBuffers and xxHash64 integrity verification.
+ *
+ * Pull items larger than [SINGLE_FRAME_THRESHOLD] (4 MB) are always streamed
+ * in 1 MB sub-frames so payloads never approach the 64 MB frame safety limit.
  */
 class BatchStreamer(
     private val fileOpsHandler: FileOpsHandler,
@@ -31,7 +44,13 @@ class BatchStreamer(
             val chunkBuf = ByteArray(DirectFileIo.BUFFER_SIZE)
             DirectFileIo.withBuffer { directBuf ->
                 for ((index, item) in items.withIndex()) {
-                    val file = File(item.path)
+                    val file = try {
+                        PathGuard.resolveInsideRoot(item.path, allowRoot = false)
+                    } catch (e: Exception) {
+                        BinaryCodec.writeError(output, ProtocolConst.OP_BATCH_PULL, e.message ?: "Invalid path")
+                        continue
+                    }
+
                     if (!file.exists() || !file.isFile) {
                         BinaryCodec.writeError(output, ProtocolConst.OP_BATCH_PULL, "Missing file: ${item.path}")
                         continue
@@ -41,23 +60,20 @@ class BatchStreamer(
                     val startOffset = item.resumeOffset.coerceIn(0L, totalLen)
                     val remaining = totalLen - startOffset
                     val mtimeMs = file.lastModified()
-                    val hasher = XxHash64.StreamingState(0L)
 
-                    // Stream file in chunks: [u32 index][u64 totalLen][i64 mtimeMs][raw bytes][u64 xxhash64]
-                    // First frame header announces the item payload size: 4 + 8 + 8 + remaining + 8
-                    val itemFrameLen = 28L + remaining
-                    if (itemFrameLen > Int.MAX_VALUE) {
-                        // Stream in 1MB sub-frames for >2GB files
-                        streamLargePullItem(index, file, startOffset, totalLen, mtimeMs, directBuf, chunkBuf, output)
+                    if (shouldStreamInChunks(remaining)) {
+                        streamChunkedPullItem(index, file, startOffset, remaining, mtimeMs, directBuf, chunkBuf, output)
                     } else {
+                        val hasher = XxHash64.StreamingState(0L)
+                        val itemFrameLen = (28L + remaining).toInt()
                         val header = BinaryCodec.encodeHeader(
                             ProtocolConst.OP_BATCH_PULL,
                             ProtocolConst.FLAG_RESPONSE,
-                            itemFrameLen.toInt()
+                            itemFrameLen
                         )
                         val meta = ByteBuffer.allocate(20).order(ByteOrder.BIG_ENDIAN)
                         meta.putInt(index)
-                        meta.putLong(totalLen)
+                        meta.putLong(remaining)
                         meta.putLong(mtimeMs)
 
                         synchronized(output) {
@@ -90,7 +106,6 @@ class BatchStreamer(
                     }
                 }
             }
-            // End-of-stream marker
             BinaryCodec.writeFrame(
                 output,
                 ProtocolConst.OP_BATCH_PULL,
@@ -102,11 +117,11 @@ class BatchStreamer(
         }
     }
 
-    private fun streamLargePullItem(
+    private fun streamChunkedPullItem(
         index: Int,
         file: File,
         startOffset: Long,
-        totalLen: Long,
+        remaining: Long,
         mtimeMs: Long,
         directBuf: ByteBuffer,
         chunkBuf: ByteArray,
@@ -115,13 +130,13 @@ class BatchStreamer(
         val hasher = XxHash64.StreamingState(0L)
         val meta = ByteBuffer.allocate(20).order(ByteOrder.BIG_ENDIAN)
         meta.putInt(index)
-        meta.putLong(totalLen)
+        meta.putLong(remaining)
         meta.putLong(mtimeMs)
         BinaryCodec.writeFrame(output, ProtocolConst.OP_BATCH_PULL, ProtocolConst.FLAG_RESPONSE, meta.array())
 
         FileChannel.open(file.toPath(), StandardOpenOption.READ).use { ch ->
             ch.position(startOffset)
-            var left = totalLen - startOffset
+            var left = remaining
             while (left > 0) {
                 directBuf.clear()
                 if (left < directBuf.capacity()) {
@@ -155,7 +170,42 @@ class BatchStreamer(
         try {
             DirectFileIo.withBuffer { directBuf ->
                 for ((index, item) in items.withIndex()) {
-                    val destFile = File(item.destPath)
+                    val requestedDest = try {
+                        PathGuard.resolveInsideRoot(item.destPath, allowRoot = false)
+                    } catch (e: Exception) {
+                        drainUnexpectedPushData(input, item)
+                        val ack = encodePushAck(index, status = 1, verifiedSize = 0L, xxhash64 = 0L, error = e.message ?: "Invalid path")
+                        BinaryCodec.writeFrame(output, ProtocolConst.OP_BATCH_PUSH, ProtocolConst.FLAG_RESPONSE, ack)
+                        continue
+                    }
+
+                    if (item.isDir) {
+                        var dirErr: String? = null
+                        if (!requestedDest.exists() && !requestedDest.mkdirs()) {
+                            dirErr = "Failed to create directory: ${requestedDest.name}"
+                        }
+                        val ack = encodePushAck(index, if (dirErr == null) 0 else 1, 0L, 0L, dirErr)
+                        BinaryCodec.writeFrame(output, ProtocolConst.OP_BATCH_PUSH, ProtocolConst.FLAG_RESPONSE, ack)
+                        continue
+                    }
+
+                    val destFile = when (item.conflictPolicy.lowercase()) {
+                        "skip" -> if (requestedDest.exists()) {
+                            drainUnexpectedPushData(input, item)
+                            val ack = encodePushAck(index, status = 0, verifiedSize = 0L, xxhash64 = 0L, error = null)
+                            BinaryCodec.writeFrame(output, ProtocolConst.OP_BATCH_PUSH, ProtocolConst.FLAG_RESPONSE, ack)
+                            continue
+                        } else {
+                            requestedDest
+                        }
+                        "keepboth" -> if (requestedDest.exists()) {
+                            resolveKeepBoth(requestedDest.parentFile!!, requestedDest.name)
+                        } else {
+                            requestedDest
+                        }
+                        else -> requestedDest
+                    }
+
                     destFile.parentFile?.mkdirs()
                     val partFile = File(destFile.parentFile, ".${destFile.name}.part")
 
@@ -176,6 +226,12 @@ class BatchStreamer(
                                     ?: throw IllegalStateException("Stream closed during BATCH_PUSH")
                                 if (frame.opCode != ProtocolConst.OP_BATCH_PUSH) {
                                     throw IllegalStateException("Unexpected opcode ${frame.opCode} in BATCH_PUSH")
+                                }
+                                if (frame.payload.isEmpty()) {
+                                    throw IllegalStateException("Received empty data frame during BATCH_PUSH")
+                                }
+                                if (frame.payload.size.toLong() > remaining) {
+                                    throw IllegalStateException("Received more bytes than declared for ${destFile.name}")
                                 }
                                 val chunk = frame.payload
                                 hasher.update(chunk, 0, chunk.size)
@@ -209,10 +265,8 @@ class BatchStreamer(
                             partFile.delete()
                             failedError = "xxHash64 mismatch: expected=$expectedHash actual=$actualHash"
                         } else {
-                            if (destFile.exists()) destFile.delete()
-                            if (!partFile.renameTo(destFile)) {
-                                throw IllegalStateException("Failed to rename .part to ${destFile.name}")
-                            }
+                            // Atomic replace: never delete destFile before moving partFile into place
+                            atomicReplace(partFile, destFile)
                             if (item.mtimeMs > 0) {
                                 destFile.setLastModified(item.mtimeMs)
                             }
@@ -247,6 +301,30 @@ class BatchStreamer(
         } finally {
             onTransferStateChanged(false)
         }
+    }
+
+    private fun drainUnexpectedPushData(input: InputStream, item: PushItem) {
+        if (item.isDir || item.size <= 0L) return
+        var rem = item.size
+        while (rem > 0) {
+            val frame = BinaryCodec.readFrame(input) ?: return
+            rem -= frame.payload.size.toLong()
+        }
+        // Drain trailing 8-byte xxHash64 frame
+        runCatching { BinaryCodec.readFrame(input) }
+    }
+
+    private fun resolveKeepBoth(dir: File, originalName: String): File {
+        val dot = originalName.lastIndexOf('.')
+        val base = if (dot > 0) originalName.substring(0, dot) else originalName
+        val ext = if (dot > 0) originalName.substring(dot) else ""
+        var candidate = File(dir, "$base - Copy$ext")
+        var idx = 2
+        while (candidate.exists()) {
+            candidate = File(dir, "$base - Copy ($idx)$ext")
+            idx++
+        }
+        return candidate
     }
 
     private fun decodePullItems(payload: ByteArray): List<PullItem> {
@@ -289,16 +367,20 @@ class BatchStreamer(
                         var destPath = ""
                         var size = 0L
                         var mtimeMs = 0L
+                        var isDir = false
+                        var conflictPolicy = "replace"
                         val itemFields = unpacker.unpackMapHeader()
                         repeat(itemFields) {
                             when (unpacker.unpackString()) {
                                 "destPath" -> destPath = unpacker.unpackString()
                                 "size" -> size = unpacker.unpackLong()
                                 "mtimeMs" -> mtimeMs = unpacker.unpackLong()
+                                "isDir" -> isDir = unpacker.unpackBoolean()
+                                "conflictPolicy" -> conflictPolicy = unpacker.unpackString()
                                 else -> unpacker.skipValue()
                             }
                         }
-                        result.add(PushItem(destPath, size, mtimeMs))
+                        result.add(PushItem(destPath, size, mtimeMs, isDir, conflictPolicy))
                     }
                 }
                 else -> unpacker.skipValue()
@@ -325,5 +407,29 @@ class BatchStreamer(
         if (error == null) packer.packNil() else packer.packString(error)
         packer.close()
         return out.toByteArray()
+    }
+
+    companion object {
+        const val SINGLE_FRAME_THRESHOLD: Long = 4L * 1024L * 1024L // 4 MB
+
+        fun shouldStreamInChunks(remainingBytes: Long): Boolean =
+            remainingBytes > SINGLE_FRAME_THRESHOLD
+
+        fun atomicReplace(partFile: File, destFile: File) {
+            try {
+                Files.move(
+                    partFile.toPath(),
+                    destFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    partFile.toPath(),
+                    destFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        }
     }
 }

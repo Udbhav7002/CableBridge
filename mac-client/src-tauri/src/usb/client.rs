@@ -41,6 +41,10 @@ pub struct DeviceInfo {
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub root_path: String,
+    #[serde(default)]
+    pub protocol_version: Option<i32>,
+    #[serde(default)]
+    pub app_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +65,8 @@ pub struct FileOpResult {
     pub ok: bool,
     pub affected: u32,
     pub error: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<String>,
 }
 
 pub fn encode_header(op_code: u8, flags: u16, payload_len: u32) -> [u8; HEADER_SIZE] {
@@ -110,13 +116,15 @@ pub async fn read_frame<R: AsyncReadExt + Unpin + ?Sized>(reader: &mut R) -> Res
     })
 }
 
-/// Dual-channel binary protocol client:
-/// - Control channel: listings, thumbnails, quicklook, file ops, 3s heartbeat
+/// Three-channel binary protocol client:
+/// - Control channel: listings, device info, file ops, 3s heartbeat
+/// - Media channel: thumbnails and QuickLook range streaming (never stalls control ops)
 /// - Bulk channel: dedicated BATCH_PULL / BATCH_PUSH stream
 pub struct UsbBinaryClient {
     link: Arc<dyn UsbLink>,
     serial: String,
     control: Mutex<Option<Box<dyn AsyncStream>>>,
+    media: Mutex<Option<Box<dyn AsyncStream>>>,
 }
 
 impl UsbBinaryClient {
@@ -125,6 +133,7 @@ impl UsbBinaryClient {
             link,
             serial,
             control: Mutex::new(None),
+            media: Mutex::new(None),
         }
     }
 
@@ -136,8 +145,13 @@ impl UsbBinaryClient {
         self.link.open_channel(&self.serial).await
     }
 
-    async fn request_control(&self, op_code: u8, payload: &[u8]) -> Result<Frame> {
-        let mut guard = self.control.lock().await;
+    async fn request_on_channel(
+        &self,
+        slot: &Mutex<Option<Box<dyn AsyncStream>>>,
+        op_code: u8,
+        payload: &[u8],
+    ) -> Result<Frame> {
+        let mut guard = slot.lock().await;
         if guard.is_none() {
             let stream = self.link.open_channel(&self.serial).await?;
             *guard = Some(stream);
@@ -150,14 +164,28 @@ impl UsbBinaryClient {
 
         match res {
             Ok(frame) => Ok(frame),
-            Err(_) => {
-                // Reconnect once on stale socket (e.g. after macOS sleep)
+            Err(first_err) => {
+                // Only retry on transport errors; surface remote application errors directly.
+                let err_str = first_err.to_string();
+                if err_str.starts_with("Remote error") {
+                    return Err(first_err);
+                }
+                guard.take();
+                self.link.invalidate_forward(&self.serial).await;
                 let mut new_stream = self.link.open_channel(&self.serial).await?;
                 let frame = Self::send_and_recv(new_stream.as_mut(), op_code, payload).await?;
                 *guard = Some(new_stream);
                 Ok(frame)
             }
         }
+    }
+
+    async fn request_control(&self, op_code: u8, payload: &[u8]) -> Result<Frame> {
+        self.request_on_channel(&self.control, op_code, payload).await
+    }
+
+    async fn request_media(&self, op_code: u8, payload: &[u8]) -> Result<Frame> {
+        self.request_on_channel(&self.media, op_code, payload).await
     }
 
     async fn send_and_recv(
@@ -245,7 +273,7 @@ impl UsbBinaryClient {
             path,
             max_dim,
         })?;
-        let frame = self.request_control(OP_GET_THUMB, &payload).await?;
+        let frame = self.request_media(OP_GET_THUMB, &payload).await?;
         Ok(frame.payload)
     }
 
@@ -262,7 +290,7 @@ impl UsbBinaryClient {
             offset,
             length,
         })?;
-        let frame = self.request_control(OP_STREAM_RANGE, &payload).await?;
+        let frame = self.request_media(OP_STREAM_RANGE, &payload).await?;
         Ok(frame.payload)
     }
 

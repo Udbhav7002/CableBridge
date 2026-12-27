@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">CableBridge</string>
     <string name="service_channel_name">CableBridge USB Transfer</string>
-    <string name="service_notification_title">CableBridge Active</string>
-    <string name="service_notification_text">Listening on localabstract:fastfiles</string>
+    <string name="service_notification_title">CableBridge Ready</string>
+    <string name="service_notification_text">Ready for high-speed USB transfer</string>
 </resources>

@@ -82,6 +82,21 @@ pub fn list_local_dir(
     Ok(entries)
 }
 
+fn ensure_not_self_contained(src: &Path, target: &Path) -> Result<()> {
+    let src_canon = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
+    let target_parent = target
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .unwrap_or_else(|| target.to_path_buf());
+    if src.is_dir() && (target_parent == src_canon || target_parent.starts_with(&src_canon)) {
+        return Err(anyhow!(
+            "Cannot move or copy folder '{}' inside itself",
+            src.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn copy_local_items(sources: &[String], dest_dir: &str) -> Result<usize> {
     let dest_root = Path::new(dest_dir);
     std::fs::create_dir_all(dest_root)?;
@@ -97,6 +112,7 @@ pub fn copy_local_items(sources: &[String], dest_dir: &str) -> Result<usize> {
             .and_then(|n| n.to_str())
             .ok_or_else(|| anyhow!("Invalid source filename"))?;
         let mut target = dest_root.join(name);
+        ensure_not_self_contained(src, &target)?;
         if target.exists() {
             target = resolve_keep_both(&target);
         }
@@ -121,6 +137,7 @@ pub fn move_local_items(sources: &[String], dest_dir: &str) -> Result<Vec<(Strin
             .and_then(|n| n.to_str())
             .ok_or_else(|| anyhow!("Invalid source filename"))?;
         let mut target = dest_root.join(name);
+        ensure_not_self_contained(src, &target)?;
         if target == src {
             continue;
         }
