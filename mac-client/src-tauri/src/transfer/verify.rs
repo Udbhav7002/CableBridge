@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
-use filetime::FileTime;
-use std::fs::File;
+use std::fs::{File, FileTimes};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -77,13 +77,12 @@ pub fn commit_part_file(
 
     let file = File::open(part_path)?;
     file.sync_all()?;
-    drop(file);
 
     if mtime_ms > 0 {
-        let secs = mtime_ms / 1000;
-        let nanos = ((mtime_ms % 1000) * 1_000_000) as u32;
-        let _ = filetime::set_file_mtime(part_path, FileTime::from_unix_time(secs, nanos));
+        let modified = UNIX_EPOCH + Duration::from_millis(mtime_ms as u64);
+        let _ = file.set_times(FileTimes::new().set_modified(modified));
     }
+    drop(file);
 
     std::fs::rename(part_path, dest_path)?;
     Ok(())

@@ -1,0 +1,50 @@
+name: Bug report
+description: Report a crash, transfer bug, connection issue, or UI glitch
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear summary of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Connect phone over USB
+        2. Open ...
+        3. Press ...
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version & chip
+      placeholder: e.g. macOS 15.2 (Apple M3)
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Android device & OS version
+      placeholder: e.g. Pixel 10a · Android 17 (API 37)
+    validations:
+      required: true
+  - type: dropdown
+    id: usb_speed
+    attributes:
+      label: USB link speed shown in CableBridge
+      options:
+        - USB 2.0 (480 Mbps)
+        - USB 3.2 Gen 1 (5 Gbps)
+        - USB 3.2 Gen 2 (10 Gbps)
+        - Not connected / Unknown
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error message or screenshot
+      description: Paste any error text shown in the app (remove personal filenames if desired).
